@@ -37,7 +37,7 @@ type command struct {
 
 // Init opens existing repositories or initializes them after inspecting their prefixes.
 func (m *Manager) Init(ctx context.Context, target *settings.BackupTarget, data map[string][]byte) error {
-	return m.withWorkspace(ctx, data, func(ctx context.Context, env []string, dir string) error {
+	return m.prepare(ctx, data, func(ctx context.Context, env []string, dir string) error {
 		store, err := m.openStore(target, data)
 		if err != nil {
 			return err
@@ -50,9 +50,9 @@ func (m *Manager) Init(ctx context.Context, target *settings.BackupTarget, data 
 	})
 }
 
-// Connect only opens existing repositories. Missing repositories return an error.
+// Connect opens existing repositories and applies the Kopia backup policy.
 func (m *Manager) Connect(ctx context.Context, target *settings.BackupTarget, data map[string][]byte) error {
-	return m.withWorkspace(ctx, data, func(ctx context.Context, env []string, dir string) error {
+	return m.prepare(ctx, data, func(ctx context.Context, env []string, dir string) error {
 		if err := m.connectRestic(ctx, target, env); err != nil {
 			return err
 		}
@@ -60,8 +60,8 @@ func (m *Manager) Connect(ctx context.Context, target *settings.BackupTarget, da
 	})
 }
 
-func (m *Manager) withWorkspace(
-	ctx context.Context, data map[string][]byte, run func(context.Context, []string, string) error,
+func (m *Manager) prepare(
+	ctx context.Context, data map[string][]byte, openRepos func(context.Context, []string, string) error,
 ) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -79,7 +79,11 @@ func (m *Manager) withWorkspace(
 	if err != nil {
 		return err
 	}
-	return run(ctx, env, dir)
+	if err := openRepos(ctx, env, dir); err != nil {
+		return err
+	}
+	return m.execute(ctx, kopiaCLI("set compression", dir, env,
+		"policy", "set", "--global", "--compression="+backuputil.KopiaCompression))
 }
 
 func (m *Manager) openStore(target *settings.BackupTarget, data map[string][]byte) (objectStore, error) {
@@ -180,8 +184,6 @@ func kopiaCommand(repo *kopiautil.Repository, action, dir string, env []string) 
 	// Content and metadata each use 32 MiB soft / 64 MiB hard limits. Indexes
 	// are separate, so these limits do not bound the whole workspace or RSS.
 	args := []string{
-		"--no-auto-maintenance", "--disable-file-logging",
-		"--config-file=" + filepath.Join(dir, "kopia.config"),
 		"repository", action, "s3", "--bucket=" + repo.Bucket, "--endpoint=" + repo.Endpoint,
 		"--region=" + repo.Region, "--prefix=" + repo.Prefix,
 		"--cache-directory=" + filepath.Join(dir, "cache"),
@@ -191,7 +193,12 @@ func kopiaCommand(repo *kopiautil.Repository, action, dir string, env []string) 
 	if repo.DisableTLS {
 		args = append(args, "--disable-tls")
 	}
-	return command{engine: "kopia", action: action, args: args, env: env}
+	return kopiaCLI(action, dir, env, args...)
+}
+
+func kopiaCLI(action, dir string, env []string, args ...string) command {
+	flags := []string{"--no-auto-maintenance", "--disable-file-logging", "--config-file=" + filepath.Join(dir, "kopia.config")}
+	return command{engine: "kopia", action: action, args: append(flags, args...), env: env}
 }
 
 func credentialEnv(data map[string][]byte) []string {

@@ -58,8 +58,9 @@ func TestInitDecisions(t *testing.T) {
 		calls string
 		fail  bool
 	}{
-		{"existing", []int{0, 0}, "restic/open,kopia/connect", false},
-		{"new", []int{10, 0, 0, 1, 0, 0}, "restic/open,restic/initialize,restic/open,kopia/connect,kopia/create,kopia/connect", false},
+		{"existing", []int{0, 0, 0}, "restic/open,kopia/connect,kopia/set compression", false},
+		{"policy failure", []int{0, 0, 1}, "restic/open,kopia/connect,kopia/set compression", true},
+		{"new", []int{10, 0, 0, 1, 0, 0, 0}, "restic/open,restic/initialize,restic/open,kopia/connect,kopia/create,kopia/connect,kopia/set compression", false},
 		{"wrong password", []int{12}, "restic/open", true},
 		{"locked", []int{11}, "restic/open", true},
 		{"network failure", []int{1}, "restic/open", true},
@@ -98,7 +99,8 @@ func TestConnectNeverInitializes(t *testing.T) {
 		calls string
 		fail  bool
 	}{
-		{"existing", []int{0, 0}, "restic/open,kopia/connect", false},
+		{"existing", []int{0, 0, 0}, "restic/open,kopia/connect,kopia/set compression", false},
+		{"policy failure", []int{0, 0, 1}, "restic/open,kopia/connect,kopia/set compression", true},
 		{"missing Restic", []int{10}, "restic/open", true},
 		{"missing Kopia", []int{0, 1}, "restic/open,kopia/connect", true},
 		{"wrong password", []int{12}, "restic/open", true},
@@ -213,7 +215,7 @@ func TestManagerSerializesCancellation(t *testing.T) {
 	require.NoError(t, <-next)
 	require.ErrorIs(t, manager.Init(ctx, repoTarget(), repoData()), context.Canceled)
 	require.ErrorIs(t, manager.Connect(ctx, repoTarget(), repoData()), context.Canceled)
-	require.Equal(t, 3, calls)
+	require.Equal(t, 4, calls)
 }
 
 func TestProcessCancellationAndPrivacy(t *testing.T) {

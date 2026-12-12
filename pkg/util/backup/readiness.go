@@ -15,7 +15,10 @@ import (
 	"github.com/harvester/harvester/pkg/util"
 )
 
-const ReadyAnnotation = "backup.harvesterhci.io/repository-ready"
+const (
+	ReadyAnnotation  = "backup.harvesterhci.io/repository-ready"
+	KopiaCompression = "zstd"
+)
 
 // A receipt contains public configuration and API revisions, never credentials
 // or password hashes. Secret replacement or modification invalidates it.
@@ -23,6 +26,8 @@ type receipt struct {
 	Target  string    `json:"target"`
 	UID     types.UID `json:"secretUID"`
 	Version string    `json:"secretVersion"`
+	// Older receipts lack this field and must run preparation on upgrade.
+	KopiaCompression string `json:"kopiaCompression"`
 }
 
 func Masked(target *settings.BackupTarget) bool {
@@ -39,7 +44,10 @@ func RepoReadyRecord(target *settings.BackupTarget, secret *corev1.Secret) (stri
 	if err != nil {
 		return "", err
 	}
-	data, err = json.Marshal(receipt{Target: string(data), UID: secret.UID, Version: secret.ResourceVersion})
+	data, err = json.Marshal(receipt{
+		Target: string(data), UID: secret.UID, Version: secret.ResourceVersion,
+		KopiaCompression: KopiaCompression,
+	})
 	return string(data), err
 }
 

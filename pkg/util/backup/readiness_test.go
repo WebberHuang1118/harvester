@@ -74,6 +74,18 @@ func TestReadinessInvalidation(t *testing.T) {
 	}
 }
 
+func TestReceiptBeforeKopiaCompression(t *testing.T) {
+	setting, target, secret := readyFixture(t)
+	legacyReceipt, err := json.Marshal(struct {
+		Target  string `json:"target"`
+		UID     string `json:"secretUID"`
+		Version string `json:"secretVersion"`
+	}{setting.Value, string(secret.UID), secret.ResourceVersion})
+	require.NoError(t, err)
+	setting.Annotations[backuputil.ReadyAnnotation] = string(legacyReceipt)
+	require.Error(t, backuputil.CheckRepoReceipt(setting, target, secret))
+}
+
 func TestLiveTargetCredentials(t *testing.T) {
 	setting, target, secret := readyFixture(t)
 	client := fake.NewSimpleClientset(setting, secret)
