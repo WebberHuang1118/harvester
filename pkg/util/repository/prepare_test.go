@@ -51,6 +51,19 @@ func repoData() map[string][]byte {
 	}
 }
 
+// requireCompressionPolicy asserts the "set compression" call really asks
+// Kopia for zstd, instead of only checking that the step ran.
+func requireCompressionPolicy(t *testing.T, cmd command) {
+	t.Helper()
+	if cmd.action != "set compression" {
+		return
+	}
+	require.Contains(t, cmd.args, "policy")
+	require.Contains(t, cmd.args, "set")
+	require.Contains(t, cmd.args, "--global")
+	require.Contains(t, cmd.args, "--compression="+backuputil.KopiaCompression)
+}
+
 func TestInitDecisions(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -77,6 +90,7 @@ func TestInitDecisions(t *testing.T) {
 			manager := Manager{store: func(*settings.BackupTarget, map[string][]byte) (objectStore, error) { return store, nil }}
 			manager.run = func(_ context.Context, cmd command) error {
 				calls = append(calls, cmd.engine+"/"+cmd.action)
+				requireCompressionPolicy(t, cmd)
 				require.NotEmpty(t, tc.codes)
 				code := tc.codes[0]
 				tc.codes = tc.codes[1:]
@@ -87,6 +101,9 @@ func TestInitDecisions(t *testing.T) {
 			}
 			err := manager.Init(context.Background(), repoTarget(), repoData())
 			require.Equal(t, tc.fail, err != nil, "%v", err)
+			if tc.name == "policy failure" {
+				require.ErrorContains(t, err, "setting Kopia compression")
+			}
 			require.Equal(t, tc.calls, strings.Join(calls, ","))
 		})
 	}
@@ -116,6 +133,7 @@ func TestConnectNeverInitializes(t *testing.T) {
 				calls = append(calls, cmd.engine+"/"+cmd.action)
 				require.NotContains(t, cmd.args, "init")
 				require.NotContains(t, cmd.args, "create")
+				requireCompressionPolicy(t, cmd)
 				require.NotEmpty(t, tc.codes)
 				code := tc.codes[0]
 				tc.codes = tc.codes[1:]
@@ -126,6 +144,9 @@ func TestConnectNeverInitializes(t *testing.T) {
 			}
 			err := manager.Connect(context.Background(), repoTarget(), repoData())
 			require.Equal(t, tc.fail, err != nil, "%v", err)
+			if tc.name == "policy failure" {
+				require.ErrorContains(t, err, "setting Kopia compression")
+			}
 			require.Equal(t, tc.calls, strings.Join(calls, ","))
 		})
 	}

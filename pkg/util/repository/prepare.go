@@ -82,8 +82,11 @@ func (m *Manager) prepare(
 	if err := openRepos(ctx, env, dir); err != nil {
 		return err
 	}
-	return m.execute(ctx, kopiaCLI("set compression", dir, env,
-		"policy", "set", "--global", "--compression="+backuputil.KopiaCompression))
+	if err := m.execute(ctx, kopiaCLI("set compression", dir, env,
+		"policy", "set", "--global", "--compression="+backuputil.KopiaCompression)); err != nil {
+		return fmt.Errorf("setting Kopia compression: %w", err)
+	}
+	return nil
 }
 
 func (m *Manager) openStore(target *settings.BackupTarget, data map[string][]byte) (objectStore, error) {
