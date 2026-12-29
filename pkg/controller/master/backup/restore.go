@@ -41,6 +41,7 @@ import (
 	restoresnapshot "github.com/harvester/harvester/pkg/restore/engine/snapshot"
 	"github.com/harvester/harvester/pkg/util"
 	"github.com/harvester/harvester/pkg/util/joblifecycle"
+	resticutil "github.com/harvester/harvester/pkg/util/restic"
 )
 
 const (
@@ -79,7 +80,7 @@ type RestoreHandler struct {
 	engines map[harvesterv1.BackupType]engine.RestoreEngine
 }
 
-func RegisterRestore(ctx context.Context, management *config.Management, _ config.Options) error {
+func registerRestore(ctx context.Context, management *config.Management, scheduler *resticutil.Scheduler) error {
 	// Get all required controllers and caches
 	controllers := getRestoreControllers(management)
 
@@ -93,7 +94,7 @@ func RegisterRestore(ctx context.Context, management *config.Management, _ confi
 	vmbo, vmro := newRestoreOperators(controllers, restClient)
 
 	// Initialize restore engines
-	engines := newRestoreEngines(controllers, management, vmbo, vmro)
+	engines := newRestoreEngines(controllers, management, vmbo, vmro, scheduler)
 
 	// Let each engine wire up its own informer event handlers (e.g. Job
 	// watchers) so engine-owned resource changes feed back into VMRestore
@@ -192,6 +193,7 @@ func newRestoreEngines(
 	management *config.Management,
 	vmbo backupcommon.VMBackupOperator,
 	vmro restorecommon.VMRestoreOperator,
+	scheduler *resticutil.Scheduler,
 ) map[harvesterv1.BackupType]engine.RestoreEngine {
 	return map[harvesterv1.BackupType]engine.RestoreEngine{
 		harvesterv1.Backup: longhorn.GetRestoreEngine(
@@ -229,7 +231,7 @@ func newRestoreEngines(
 			management.HarvesterFactory.Harvesterhci().V1beta1().Setting(),
 			controllers.jobs,
 			controllers.vmrs,
-			management.ClientSet,
+			scheduler,
 		),
 		harvesterv1.Kopia: restorekopia.GetRestoreEngine(
 			vmbo,

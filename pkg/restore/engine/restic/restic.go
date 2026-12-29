@@ -12,7 +12,6 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
@@ -46,7 +45,7 @@ type ResticRestoreEngine struct {
 	jobController ctlbatchv1.JobController
 	jobClient     ctlbatchv1.JobClient
 	vmrController ctlharvesterv1.VirtualMachineRestoreController
-	clientset     kubernetes.Interface
+	scheduler     *resticutil.Scheduler
 }
 
 func GetRestoreEngine(
@@ -58,7 +57,7 @@ func GetRestoreEngine(
 	settingClient ctlharvesterv1.SettingClient,
 	jobController ctlbatchv1.JobController,
 	vmrController ctlharvesterv1.VirtualMachineRestoreController,
-	clientset kubernetes.Interface,
+	scheduler *resticutil.Scheduler,
 ) engine.RestoreEngine {
 	return &ResticRestoreEngine{
 		vmbo:          vmbo,
@@ -70,7 +69,7 @@ func GetRestoreEngine(
 		jobController: jobController,
 		jobClient:     jobController,
 		vmrController: vmrController,
-		clientset:     clientset,
+		scheduler:     scheduler,
 	}
 }
 
@@ -140,7 +139,7 @@ func (re *ResticRestoreEngine) resumeHandoff(
 	vmr *harvesterv1.VirtualMachineRestore, vr *harvesterv1.VolumeRestore,
 	vb *harvesterv1.VolumeBackup,
 ) (bool, error) {
-	volumes := datamover.Volumes{Client: re.clientset}
+	volumes := datamover.Volumes{Client: re.scheduler.Client}
 	found, ready, err := volumes.ResumeHandoff(
 		vmr, re.stagingName(vmr, vr), re.destinationPVC(vmr, vr, vb),
 	)
@@ -196,7 +195,7 @@ func (re *ResticRestoreEngine) UpdateProgress(vmr *harvesterv1.VirtualMachineRes
 	if current == 100 {
 		return 100, nil
 	}
-	pct, err := jobprogress.FetchRestoreProgress(context.Background(), re.clientset, joblifecycle.Namespace, re.jobName(vmr, vr))
+	pct, err := jobprogress.FetchRestoreProgress(context.Background(), re.scheduler.Client, joblifecycle.Namespace, re.jobName(vmr, vr))
 	if err != nil {
 		return int64(current), nil
 	}
@@ -316,6 +315,7 @@ func (re *ResticRestoreEngine) createRestoreJob(
 		runtime.Command, writer, pvName, tags,
 	)
 	job := newRestoreJob(runtime, command, pvcName, jobName)
+	job.Labels[resticutil.PhaseLabel] = resticutil.Restore
 	return re.startJob(vmr, vmb, job)
 }
 
@@ -374,7 +374,7 @@ func (re *ResticRestoreEngine) checkRemoteSnapshot(
 	namespace := joblifecycle.Namespace
 	result, err := resticutil.CheckSnapshotJob(
 		context.Background(),
-		re.clientset,
+		re.scheduler.Client,
 		checkName,
 		func(name string) (*batchv1.Job, error) {
 			job, err := re.getJob(vmr, name)
@@ -425,6 +425,7 @@ func (re *ResticRestoreEngine) createCheckJob(
 		Runtime:   runtime,
 		Tags:      re.snapshotTags(vmb, *vbName),
 	})
+	job.Labels[resticutil.PhaseLabel] = resticutil.Check
 	return re.startJob(vmr, vmb, job)
 }
 
@@ -435,17 +436,7 @@ func (re *ResticRestoreEngine) jobRuntime(
 	if err != nil {
 		return nil, err
 	}
-	runtime, hasCapacity, err := resticutil.NewJobRuntime(
-		context.Background(), re.clientset,
-		jobcredentials.Name(name), repository, resticutil.JobLabels(nil),
-	)
-	if err != nil {
-		return nil, err
-	}
-	if !hasCapacity {
-		return nil, engine.ErrRetryLater
-	}
-	return runtime, nil
+	return resticutil.NewJobRuntime(jobcredentials.Name(name), repository, resticutil.JobLabels(nil))
 }
 
 func (re *ResticRestoreEngine) startJob(
@@ -459,13 +450,7 @@ func (re *ResticRestoreEngine) startJob(
 	}
 	joblifecycle.Track(&job.ObjectMeta, vmr, vmRestoreKind)
 	client := jobcredentials.Client{Jobs: re.jobClient, Secrets: re.secretClient}
-	job, err = client.Create(job)
-	if err != nil {
-		return err
-	}
-	return client.Ensure(job, func() (map[string][]byte, error) {
-		return data, nil
-	})
+	return re.scheduler.Start(client, job, data)
 }
 
 func (re *ResticRestoreEngine) snapshotTags(
@@ -480,7 +465,7 @@ func (re *ResticRestoreEngine) snapshotTags(
 
 func (re *ResticRestoreEngine) ensureSecret(vmb *harvesterv1.VirtualMachineBackup, job *batchv1.Job) error {
 	client := jobcredentials.Client{Jobs: re.jobClient, Secrets: re.secretClient}
-	return client.Ensure(job, func() (map[string][]byte, error) {
+	return re.scheduler.Ensure(client, job, func() (map[string][]byte, error) {
 		return re.targets.ThirdPartyCredentials(
 			re.vmbo.GetBackupTarget(vmb), resticutil.PasswordKey,
 		)
@@ -504,10 +489,10 @@ func (re *ResticRestoreEngine) syncFromJob(
 	if job.Status.Failed > 0 {
 		return fmt.Errorf("restic restore job %s/%s failed", job.Namespace, job.Name)
 	}
-	if job.Status.Succeeded == 0 {
+	if job.Status.Succeeded == 0 || !resticutil.Succeeded(job) {
 		return engine.ErrRetryLater
 	}
-	volumes := datamover.Volumes{Client: re.clientset}
+	volumes := datamover.Volumes{Client: re.scheduler.Client}
 	return volumes.BeginHandoff(
 		vmr, re.stagingName(vmr, vr), job.Name, re.destinationPVC(vmr, vr, vb),
 	)
@@ -541,8 +526,8 @@ func (re *ResticRestoreEngine) Delete(vmr *harvesterv1.VirtualMachineRestore) er
 	if re.vmro.GetType(vmr) != harvesterv1.Restic {
 		return nil
 	}
-	if err := datamover.StopJobs(re.clientset, vmr, vmRestoreKind); err != nil {
+	if err := datamover.StopJobs(re.scheduler.Client, vmr, vmRestoreKind); err != nil {
 		return err
 	}
-	return (datamover.Volumes{Client: re.clientset}).Cleanup(vmr)
+	return (datamover.Volumes{Client: re.scheduler.Client}).Cleanup(vmr)
 }

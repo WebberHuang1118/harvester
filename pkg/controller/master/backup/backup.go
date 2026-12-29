@@ -45,6 +45,7 @@ import (
 	ctlsnapshotv1 "github.com/harvester/harvester/pkg/generated/controllers/snapshot.storage.k8s.io/v1"
 	"github.com/harvester/harvester/pkg/settings"
 	backuputil "github.com/harvester/harvester/pkg/util/backup"
+	resticutil "github.com/harvester/harvester/pkg/util/restic"
 )
 
 const (
@@ -59,8 +60,17 @@ const (
 
 var vmBackupKind = harvesterv1.SchemeGroupVersion.WithKind(vmBackupKindName)
 
-// RegisterBackup register the vmBackup and volumeSnapshot controller
-func RegisterBackup(ctx context.Context, management *config.Management, _ config.Options) error {
+// RegisterBackupAndRestore shares one scheduler between the two Restic engines.
+func RegisterBackupAndRestore(ctx context.Context, management *config.Management, _ config.Options) error {
+	h := management.HarvesterFactory.Harvesterhci().V1beta1()
+	scheduler := resticutil.NewScheduler(management.ClientSet, h.VirtualMachineBackup(), h.VirtualMachineRestore())
+	if err := registerBackup(ctx, management, scheduler); err != nil {
+		return err
+	}
+	return registerRestore(ctx, management, scheduler)
+}
+
+func registerBackup(ctx context.Context, management *config.Management, scheduler *resticutil.Scheduler) error {
 	// Get all required controllers and caches
 	controllers := getBackupControllers(management)
 
@@ -78,7 +88,7 @@ func RegisterBackup(ctx context.Context, management *config.Management, _ config
 	if err != nil {
 		return err
 	}
-	engines := newBackupEngines(controllers, management, vmbo, snapshotClient)
+	engines := newBackupEngines(controllers, management, vmbo, snapshotClient, scheduler)
 
 	// Let each engine wire up its own informer event handlers (e.g. Job
 	// watchers) so engine-owned resource changes feed back into VMBackup
@@ -170,6 +180,7 @@ func newBackupEngines(
 	management *config.Management,
 	vmbo common.VMBackupOperator,
 	snapshotClient dynamic.Interface,
+	scheduler *resticutil.Scheduler,
 ) map[harvesterv1.BackupType]engine.BackupEngine {
 	return map[harvesterv1.BackupType]engine.BackupEngine{
 		harvesterv1.Snapshot: snapshot.GetBackupEngine(
@@ -206,7 +217,7 @@ func newBackupEngines(
 			management.HarvesterFactory.Harvesterhci().V1beta1().Setting(),
 			controllers.storageClasses.Cache(),
 			controllers.jobs,
-			management.ClientSet,
+			scheduler,
 		),
 		harvesterv1.Kopia: backupkopia.GetBackupEngine(
 			vmbo,

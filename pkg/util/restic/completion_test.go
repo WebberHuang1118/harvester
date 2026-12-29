@@ -72,6 +72,19 @@ fake() {
 	}
 }
 
+func uploadForTag(t *testing.T, command string, tags []string) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "receipt")
+	out, err := runShell(t, UploadCommand(command, "printf complete-data", "volume", tags, "first", file))
+	require.NoError(t, err, out)
+	data, err := os.ReadFile(file)
+	require.NoError(t, err)
+	var receipt struct{ SnapshotID string }
+	require.NoError(t, json.Unmarshal(data, &receipt))
+	require.Len(t, receipt.SnapshotID, 64)
+	return receipt.SnapshotID
+}
+
 func TestBackupRejectsUnwrittenTag(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("requires an unprivileged user to deny snapshot writes")
@@ -93,7 +106,8 @@ fault() {
 }
 `, shellQuote(lr.binary), shellQuote(snapshots), shellQuote(lr.binary), shellQuote(snapshots), shellQuote(tagStatus))
 	tags := []string{"ns=default", "vmb=unwritten-tag", "sn=volume"}
-	script += BackupCommand("fault", "printf complete-data", "volume", tags)
+	id := uploadForTag(t, shellQuote(lr.binary)+" --no-cache", tags)
+	script += TagCommand("fault", tags, "first", id)
 	out, err := runShell(t, script)
 	require.Error(t, err, out)
 	require.Contains(t, out, "unable to modify the tags")
@@ -120,7 +134,8 @@ retain() {
 }
 `, shellQuote(lr.binary), shellQuote(saved), shellQuote(lr.binary), shellQuote(saved))
 	tags := []string{"ns=default", "vmb=retained-snapshot", "sn=volume"}
-	script += BackupCommand("retain", "printf complete-data", "volume", tags)
+	id := uploadForTag(t, shellQuote(lr.binary)+" --no-cache", tags)
+	script += TagCommand("retain", tags, "first", id)
 	out, err := runShell(t, script)
 	require.NoError(t, err, out)
 	var snapshots []struct {

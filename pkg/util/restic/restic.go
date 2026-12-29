@@ -162,33 +162,24 @@ func JobLabels(labels map[string]string) map[string]string {
 }
 
 func NewJobRuntime(
-	ctx context.Context,
-	clientset kubernetes.Interface,
 	secretName string,
 	repository *RepositoryConfig,
 	labels map[string]string,
-) (*JobRuntime, bool, error) {
+) (*JobRuntime, error) {
 	if repository == nil {
-		return nil, false, fmt.Errorf("restic repository config is nil")
+		return nil, fmt.Errorf("restic repository config is nil")
 	}
 	image, err := Image()
 	if err != nil {
-		return nil, false, err
-	}
-	hasCapacity, err := JobHasCapacity(ctx, clientset)
-	if err != nil {
-		return nil, false, err
-	}
-	if !hasCapacity {
-		return nil, false, nil
+		return nil, err
 	}
 	cacheVolume, cacheMount, err := CacheVolumeAndMount()
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	resources, err := JobResources()
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 
 	runtime := &JobRuntime{
@@ -206,7 +197,7 @@ func NewJobRuntime(
 			Name: CacheVolume, MountPath: "/tmp",
 		})
 	}
-	return runtime, true, nil
+	return runtime, nil
 }
 
 func CheckSnapshotJob(
@@ -289,7 +280,9 @@ func ForgetCommand(resticCommand string, tags []string) string {
 	// --keep-last 0 would instead be interpreted as no retention policy.
 	return fmt.Sprintf(
 		"%s unlock && %s --retry-lock 5m forget --tag=%s --unsafe-allow-remove-all --prune; "+
-			"RESTIC_EXIT_CODE=$?; test \"$RESTIC_EXIT_CODE\" -ne 10 || exit 0; exit \"$RESTIC_EXIT_CODE\"",
+			"RESTIC_EXIT_CODE=$?; test \"$RESTIC_EXIT_CODE\" -ne 10 || exit 0; "+
+			"if [ \"$RESTIC_EXIT_CODE\" -eq 11 ]; then echo 'Repository is locked; retrying forget' >&2; fi; "+
+			"exit \"$RESTIC_EXIT_CODE\"",
 		resticCommand,
 		resticCommand,
 		strings.Join(tags, ","),
@@ -322,39 +315,6 @@ func CacheVolumeAndMount() (*corev1.Volume, *corev1.VolumeMount, error) {
 
 func JobResources() (corev1.ResourceRequirements, error) {
 	return settings.BackupResources("restic")
-}
-
-func JobHasCapacity(ctx context.Context, clientset kubernetes.Interface) (bool, error) {
-	config, err := settings.GetThirdPartyBackupConfig()
-	if err != nil {
-		return false, err
-	}
-	maxConcurrent := config.Restic.MaxConcurrentJobs
-	if maxConcurrent <= 0 {
-		return true, nil
-	}
-	if clientset == nil {
-		return false, fmt.Errorf("clientset is nil")
-	}
-
-	pods, err := clientset.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
-		LabelSelector: fmt.Sprintf("%s=%s", LabelResticJob, LabelValueTrue),
-	})
-	if err != nil {
-		return false, fmt.Errorf("listing restic pods for scheduling: %w", err)
-	}
-
-	activeTotal := 0
-	for _, pod := range pods.Items {
-		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-			continue
-		}
-		activeTotal++
-	}
-	if activeTotal >= maxConcurrent {
-		return false, nil
-	}
-	return true, nil
 }
 
 func SnapshotTag(backupName string) string {

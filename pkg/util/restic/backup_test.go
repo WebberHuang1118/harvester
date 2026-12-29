@@ -147,14 +147,17 @@ func TestLocalBackupCompletion(t *testing.T) {
 		"sh -c 'printf partial; exit 1'",
 		"sh -c 'printf partial; kill -KILL $$'",
 	} {
-		out, err = runShell(t, BackupCommand(command, reader, "volume", tags))
+		file := filepath.Join(t.TempDir(), "receipt")
+		out, err = runShell(t, UploadCommand(command, reader, "volume", tags, "interrupted", file))
 		require.Error(t, err, out)
+		require.NoFileExists(t, file)
 		out, err = runShell(t, SnapshotCheckCommand(command, tags))
 		var exit *exec.ExitError
 		require.ErrorAs(t, err, &exit, out)
 		require.Equal(t, SnapshotCheckMissingExitCode, exit.ExitCode())
 	}
-	out, err = runShell(t, BackupCommand(command, "printf complete-data", "volume", tags))
+	id := uploadForTag(t, command, tags)
+	out, err = runShell(t, TagCommand(command, tags, "first", id))
 	require.NoError(t, err, out)
 	out, err = runShell(t, SnapshotCheckCommand(command, tags))
 	require.NoError(t, err, out)

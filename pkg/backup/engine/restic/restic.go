@@ -8,14 +8,13 @@ import (
 	ctlbatchv1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/batch/v1"
 	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
 	ctlstoragev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/storage/v1"
-	"github.com/sirupsen/logrus"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/dynamic"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
@@ -34,6 +33,8 @@ import (
 
 const (
 	jobNamePrefix       = "restic-backup"
+	tagJobNamePrefix    = "restic-tag"
+	targetAnnotation    = "harvesterhci.io/restic-repository-id"
 	forgetJobNamePrefix = "restic-forget"
 	checkJobNamePrefix  = "restic-check"
 	vmBackupKind        = "VirtualMachineBackup"
@@ -51,7 +52,7 @@ type ResticEngine struct {
 	targets       backuputil.TargetClient
 	jobController ctlbatchv1.JobController
 	jobClient     ctlbatchv1.JobClient
-	clientset     kubernetes.Interface
+	scheduler     *resticutil.Scheduler
 }
 
 func GetBackupEngine(
@@ -65,7 +66,7 @@ func GetBackupEngine(
 	settingClient ctlharvesterv1.SettingClient,
 	scCache ctlstoragev1.StorageClassCache,
 	jobController ctlbatchv1.JobController,
-	clientset kubernetes.Interface,
+	scheduler *resticutil.Scheduler,
 ) engine.BackupEngine {
 	return &ResticEngine{
 		imports:       datamover.Snapshots{Client: snapshotClient},
@@ -79,27 +80,33 @@ func GetBackupEngine(
 		targets:       backuputil.TargetClient{Settings: settingClient, Secrets: secretClient},
 		jobController: jobController,
 		jobClient:     jobController,
-		clientset:     clientset,
+		scheduler:     scheduler,
 	}
 }
 
-// RegisterWatchers registers a Job event handler that maps Job changes back to
-// the owning VMBackup and enqueues it. This
-// removes polling latency — when our backup or forget Job's status changes the
-// VMBackup is reconciled immediately.
+// The last reader can belong to a different backup or restore. Wake the
+// waiting writer as well as the Job's own parent when that reader stops.
 func (re *ResticEngine) RegisterWatchers(ctx context.Context, enqueue func(namespace, name string)) {
-	re.jobController.OnChange(ctx, "restic-backup-job-watcher", func(_ string, job *batchv1.Job) (*batchv1.Job, error) {
-		if job == nil {
-			return nil, nil
-		}
-		if job.Labels[resticutil.LabelResticJob] != resticutil.LabelValueTrue {
-			return job, nil
-		}
+	wake := func(job *batchv1.Job) {
 		if name := joblifecycle.ParentName(job.ObjectMeta, vmBackupKind); name != "" {
 			enqueue(job.Annotations[joblifecycle.AnnotationParentNamespace], name)
+		}
+	}
+	re.jobController.OnChange(ctx, "restic-backup-job-watcher", func(_ string, job *batchv1.Job) (*batchv1.Job, error) {
+		if job == nil || job.Labels[resticutil.LabelResticJob] != resticutil.LabelValueTrue {
 			return job, nil
 		}
-
+		wake(job)
+		if !resticutil.Succeeded(job) && !resticutil.Failed(job) && job.DeletionTimestamp == nil {
+			return job, nil
+		}
+		writer, err := re.scheduler.WaitingWriter(ctx)
+		if err != nil {
+			return job, err
+		}
+		if writer != nil {
+			wake(writer)
+		}
 		return job, nil
 	})
 }
@@ -123,7 +130,7 @@ func (re *ResticEngine) Reconcile(
 		_, err := re.checkRemoteSnapshot(vmb, vb)
 		return err
 	}
-	return re.reconcileBackupJob(vmb, vb)
+	return re.reconcileUpload(vmb, vb)
 }
 
 func (re *ResticEngine) Prepare(
@@ -136,7 +143,7 @@ func (re *ResticEngine) Prepare(
 	return re.vsHelper.PrepareSnapshots(vmb, vsClassMap)
 }
 
-func (re *ResticEngine) reconcileBackupJob(
+func (re *ResticEngine) reconcileUpload(
 	vmb *harvesterv1.VirtualMachineBackup,
 	vb *harvesterv1.VolumeBackup,
 ) error {
@@ -148,22 +155,29 @@ func (re *ResticEngine) reconcileBackupJob(
 	// overridden by a previously cached remote snapshot check.
 	job, err := joblifecycle.GetJob(re.jobClient, vmb, vmBackupKind, jobName)
 	if apierrors.IsNotFound(err) {
-		return re.startBackupJob(vmb, vb, jobName)
+		return re.startUpload(vmb, vb, jobName)
 	}
 	if err != nil {
 		return err
 	}
+	if phase := job.Labels[resticutil.PhaseLabel]; phase != resticutil.Upload {
+		return fmt.Errorf("unexpected Restic upload phase %q for Job %s", phase, job.Name)
+	}
 	if err := re.ensureSecret(vmb, job); err != nil {
 		return err
 	}
-	return re.syncFromJob(vb, job)
+	return re.syncUpload(vmb, vb, job)
 }
 
-func (re *ResticEngine) startBackupJob(
+func (re *ResticEngine) startUpload(
 	vmb *harvesterv1.VirtualMachineBackup,
 	vb *harvesterv1.VolumeBackup,
 	jobName string,
 ) error {
+	if err := re.checkOrphanedTag(vmb, vb, jobName); err != nil {
+		return err
+	}
+
 	if ready, err := re.checkRemoteSnapshot(vmb, vb); ready || err != nil {
 		return err
 	}
@@ -172,18 +186,35 @@ func (re *ResticEngine) startBackupJob(
 	if err := re.ensureClonePVC(vmb, vb, clonePVCName); err != nil {
 		return err
 	}
-	if err := re.createBackupJob(vmb, vb, clonePVCName, jobName); err != nil {
+
+	if err := re.createUploadJob(vmb, vb, clonePVCName, jobName); err != nil {
 		return err
 	}
 	return engine.ErrRetryLater
 }
 
+func (re *ResticEngine) checkOrphanedTag(
+	vmb *harvesterv1.VirtualMachineBackup, vb *harvesterv1.VolumeBackup, uploadName string,
+) error {
+	tagName := joblifecycle.Name(tagJobNamePrefix, vmb, re.volumeSnapshotName(vb))
+	_, err := joblifecycle.GetJob(re.jobClient, vmb, vmBackupKind, tagName)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("upload checkpoint %s is missing for tag Job %s", uploadName, tagName)
+}
+
 func (re *ResticEngine) refreshProgress(vb *harvesterv1.VolumeBackup, namespace, jobName string) int {
 	current := re.vmbo.GetVolBackupProgress(vb)
-	pct, err := jobprogress.FetchProgressPercent(context.Background(), re.clientset, namespace, jobName)
+	pct, err := jobprogress.FetchProgressPercent(context.Background(), re.scheduler.Client, namespace, jobName)
 	if err != nil {
 		return current
 	}
+	// Upload progress alone cannot establish completion of the tag.
+	pct = min(pct, 99)
 	if err := re.vmbo.SetVolBackupProgress(vb, pct); err != nil {
 		return current
 	}
@@ -300,19 +331,10 @@ func (re *ResticEngine) syncFromForgetJob(job *batchv1.Job) error {
 	if job.Status.Succeeded > 0 {
 		return nil
 	}
-	if job.DeletionTimestamp != nil {
-		return re.retryForgetJob(job)
+	if job.DeletionTimestamp == nil && !resticutil.Failed(job) {
+		return engine.ErrRetryLater
 	}
-	for _, condition := range job.Status.Conditions {
-		if condition.Type != batchv1.JobFailed || condition.Status != corev1.ConditionTrue {
-			continue
-		}
-		return re.retryForgetJob(job)
-	}
-	return engine.ErrRetryLater
-}
 
-func (re *ResticEngine) retryForgetJob(job *batchv1.Job) error {
 	if err := joblifecycle.Delete(re.jobClient, job); err != nil {
 		return err
 	}
@@ -383,7 +405,7 @@ func (re *ResticEngine) waitsForImmediateBinding(pvc *corev1.PersistentVolumeCla
 	return *sc.VolumeBindingMode != storagev1.VolumeBindingWaitForFirstConsumer
 }
 
-func (re *ResticEngine) createBackupJob(
+func (re *ResticEngine) createUploadJob(
 	vmb *harvesterv1.VirtualMachineBackup, vb *harvesterv1.VolumeBackup,
 	clonePVCName, jobName string,
 ) error {
@@ -395,12 +417,21 @@ func (re *ResticEngine) createBackupJob(
 	if vbName == nil {
 		return fmt.Errorf("volume backup name is nil")
 	}
-	command := resticutil.BackupCommand(
+	// The Job name binds this unique attempt to the parent UID and volume.
+	attempt := jobName + "-" + string(uuid.NewUUID())
+	command := resticutil.UploadCommand(
 		runtime.Command,
 		acceleratedio.ReadCommand("/dev/"+clonePVCName),
 		re.vmbo.GetVolBackupPVName(vb), re.snapshotTags(vmb, *vbName),
+		attempt, corev1.TerminationMessagePathDefault,
 	)
-	return re.startJob(vmb, newBackupJob(runtime, command, clonePVCName, jobName))
+	job := newBackupJob(runtime, command, clonePVCName, jobName)
+	job.Labels[resticutil.PhaseLabel] = resticutil.Upload
+	job.Annotations = map[string]string{
+		resticutil.AttemptAnnotation: attempt,
+		targetAnnotation:             re.vmbo.GetRepositoryID(vmb),
+	}
+	return re.startJob(vmb, job)
 }
 
 func newBackupJob(runtime *resticutil.JobRuntime, command, pvcName, name string) *batchv1.Job {
@@ -418,8 +449,7 @@ func newBackupJob(runtime *resticutil.JobRuntime, command, pvcName, name string)
 			Labels:    labels,
 		},
 		Spec: batchv1.JobSpec{
-			BackoffLimit:            ptr.To[int32](0),
-			TTLSecondsAfterFinished: ptr.To[int32](60),
+			BackoffLimit: ptr.To[int32](0),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: labels,
@@ -456,7 +486,7 @@ func (re *ResticEngine) checkRemoteSnapshot(
 		return false, err
 	}
 	result, err := resticutil.CheckSnapshotJob(
-		context.Background(), re.clientset, name,
+		context.Background(), re.scheduler.Client, name,
 		func(name string) (*batchv1.Job, error) {
 			return re.getCheckJob(vmb, name)
 		},
@@ -539,6 +569,7 @@ func (re *ResticEngine) createCheckJob(
 		Runtime:   runtime,
 		Tags:      re.snapshotTags(vmb, *vbName),
 	})
+	job.Labels[resticutil.PhaseLabel] = resticutil.Check
 	return re.startJob(vmb, job)
 }
 
@@ -555,10 +586,12 @@ func (re *ResticEngine) createForgetJob(
 		return nil
 	}
 	command := resticutil.ForgetCommand(runtime.Command, re.snapshotTags(vmb, *vbName))
-	return re.startJob(vmb, newForgetJob(runtime, command, jobName))
+	job := newMetadataJob(runtime, "forget", command, jobName)
+	job.Labels[resticutil.PhaseLabel] = resticutil.Forget
+	return re.startJob(vmb, job)
 }
 
-func newForgetJob(runtime *resticutil.JobRuntime, command, name string) *batchv1.Job {
+func newMetadataJob(runtime *resticutil.JobRuntime, container, command, name string) *batchv1.Job {
 	labels := runtime.Labels
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
@@ -577,7 +610,7 @@ func newForgetJob(runtime *resticutil.JobRuntime, command, name string) *batchv1
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyNever,
 					Containers: []corev1.Container{{
-						Name:         "forget",
+						Name:         container,
 						Image:        runtime.Image,
 						Env:          runtime.Env,
 						Command:      []string{"/bin/sh", "-c"},
@@ -600,16 +633,7 @@ func (re *ResticEngine) jobRuntime(
 	if err != nil {
 		return nil, err
 	}
-	runtime, hasCapacity, err := resticutil.NewJobRuntime(
-		context.Background(), re.clientset, jobcredentials.Name(name), repository, resticutil.JobLabels(nil),
-	)
-	if err != nil {
-		return nil, err
-	}
-	if !hasCapacity {
-		return nil, engine.ErrRetryLater
-	}
-	return runtime, nil
+	return resticutil.NewJobRuntime(jobcredentials.Name(name), repository, resticutil.JobLabels(nil))
 }
 
 func (re *ResticEngine) startJob(vmb *harvesterv1.VirtualMachineBackup, job *batchv1.Job) error {
@@ -619,15 +643,13 @@ func (re *ResticEngine) startJob(vmb *harvesterv1.VirtualMachineBackup, job *bat
 	if err != nil {
 		return err
 	}
+	return re.createJob(vmb, job, data)
+}
+
+func (re *ResticEngine) createJob(vmb *harvesterv1.VirtualMachineBackup, job *batchv1.Job, data map[string][]byte) error {
 	joblifecycle.Track(&job.ObjectMeta, vmb, vmBackupKind)
 	client := jobcredentials.Client{Jobs: re.jobClient, Secrets: re.secretClient}
-	job, err = client.Create(job)
-	if err != nil {
-		return err
-	}
-	return client.Ensure(job, func() (map[string][]byte, error) {
-		return data, nil
-	})
+	return re.scheduler.Start(client, job, data)
 }
 
 func (re *ResticEngine) snapshotTags(vmb *harvesterv1.VirtualMachineBackup, name string) []string {
@@ -640,7 +662,7 @@ func (re *ResticEngine) snapshotTags(vmb *harvesterv1.VirtualMachineBackup, name
 
 func (re *ResticEngine) ensureSecret(vmb *harvesterv1.VirtualMachineBackup, job *batchv1.Job) error {
 	client := jobcredentials.Client{Jobs: re.jobClient, Secrets: re.secretClient}
-	return client.Ensure(job, func() (map[string][]byte, error) {
+	return re.scheduler.Ensure(client, job, func() (map[string][]byte, error) {
 		return re.targets.ThirdPartyCredentials(
 			re.vmbo.GetBackupTarget(vmb), resticutil.PasswordKey,
 		)
@@ -653,23 +675,6 @@ func (re *ResticEngine) repository(vmb *harvesterv1.VirtualMachineBackup) (*rest
 		return nil, err
 	}
 	return resticutil.Repository(target)
-}
-
-func (re *ResticEngine) syncFromJob(vb *harvesterv1.VolumeBackup, job *batchv1.Job) error {
-	if job.Status.Failed > 0 {
-		return fmt.Errorf("restic backup job %s/%s failed", job.Namespace, job.Name)
-	}
-	if job.Status.Succeeded == 0 {
-		re.refreshProgress(vb, job.Namespace, job.Name)
-		return engine.ErrRetryLater
-	}
-	if _, err := re.markReady(vb); err != nil {
-		return err
-	}
-	// Cleanup is deferred to the next reconcile (when ReadyToUse is persisted)
-	// to avoid a race where Update fails after we've deleted the VS/clone PVC.
-	logrus.Debugf("restic backup job %s/%s completed", job.Namespace, job.Name)
-	return nil
 }
 
 // Cleanup removes temporary resources after upload or before backup deletion.
@@ -704,9 +709,9 @@ func (re *ResticEngine) cleanupTemporaryResources(vmb *harvesterv1.VirtualMachin
 func (re *ResticEngine) stopVolumeJobs(
 	vmb *harvesterv1.VirtualMachineBackup, vb *harvesterv1.VolumeBackup,
 ) error {
-	for _, prefix := range []string{jobNamePrefix, checkJobNamePrefix} {
+	for _, prefix := range []string{jobNamePrefix, tagJobNamePrefix, checkJobNamePrefix} {
 		name := joblifecycle.Name(prefix, vmb, re.volumeSnapshotName(vb))
-		if err := datamover.StopJob(re.clientset, vmb, vmBackupKind, name); err != nil {
+		if err := datamover.StopJob(re.scheduler.Client, vmb, vmBackupKind, name); err != nil {
 			return err
 		}
 	}
@@ -775,7 +780,7 @@ func (re *ResticEngine) checkJobName(vmb *harvesterv1.VirtualMachineBackup, vb *
 
 func (re *ResticEngine) deleteClonePVC(vmb *harvesterv1.VirtualMachineBackup, vb *harvesterv1.VolumeBackup) error {
 	name := re.clonePVCName(vmb, vb)
-	pvc, err := re.clientset.CoreV1().PersistentVolumeClaims(joblifecycle.Namespace).Get(context.Background(), name, metav1.GetOptions{})
+	pvc, err := re.scheduler.Client.CoreV1().PersistentVolumeClaims(joblifecycle.Namespace).Get(context.Background(), name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -788,5 +793,5 @@ func (re *ResticEngine) deleteClonePVC(vmb *harvesterv1.VirtualMachineBackup, vb
 	if err := datamover.SnapshotSource(pvc, re.importedSnapshot(vmb, vb)); err != nil {
 		return err
 	}
-	return datamover.DeleteClaim(re.clientset, vmb, vmBackupKind, name)
+	return datamover.DeleteClaim(re.scheduler.Client, vmb, vmBackupKind, name)
 }

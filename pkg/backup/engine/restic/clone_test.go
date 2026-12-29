@@ -23,6 +23,7 @@ import (
 	"github.com/harvester/harvester/pkg/util/datamover"
 	"github.com/harvester/harvester/pkg/util/fakeclients"
 	"github.com/harvester/harvester/pkg/util/joblifecycle"
+	resticutil "github.com/harvester/harvester/pkg/util/restic"
 )
 
 func cloneFixture() (
@@ -64,7 +65,7 @@ func cloneFixture() (
 	re.pvcClient = fakeclients.PersistentVolumeClaimClient(clientset.CoreV1().PersistentVolumeClaims)
 	re.jobClient = fakeclients.JobClient(clientset.BatchV1().Jobs)
 	re.vsClient = fakeclients.VolumeSnapshotClient(clientset.SnapshotV1().VolumeSnapshots)
-	re.clientset = fakeclients.KubernetesClient(clientset)
+	re.scheduler = resticutil.NewScheduler(fakeclients.KubernetesClient(clientset), nil, nil)
 	scheme := runtime.NewScheme()
 	_ = snapshotv6.AddToScheme(scheme)
 	original := &snapshotv6.VolumeSnapshot{ObjectMeta: source.ObjectMeta, Status: &snapshotv6.VolumeSnapshotStatus{ReadyToUse: ptr.To(true), BoundVolumeSnapshotContentName: ptr.To("source-content")}}

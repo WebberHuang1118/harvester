@@ -53,24 +53,31 @@ func (c Client) Create(job *batchv1.Job) (*batchv1.Job, error) {
 // Ensure also repairs credentials after a controller restart or Secret loss.
 // Finished and deleting Jobs do not need credentials to report their results.
 func (c Client) Ensure(job *batchv1.Job, data func() (map[string][]byte, error)) error {
-	if !pending(job) {
-		return nil
-	}
-	if job.UID == "" {
-		return fmt.Errorf("job %s/%s has no UID", job.Namespace, job.Name)
-	}
-	if err := c.ensureSecret(job, data); err != nil {
+	resume, err := c.Prepare(job, data)
+	if err != nil || !resume {
 		return err
 	}
-	if !ptr.Deref(job.Spec.Suspend, false) {
-		return nil
-	}
-	return c.resumeJob(job)
+	return c.Resume(job, nil)
 }
 
-// resumeJob reloads on each attempt because the Job controller can update status
-// between creation and resuming. Never resume a replacement or completed Job.
-func (c Client) resumeJob(job *batchv1.Job) error {
+// Prepare repairs credentials without dispatching and reports whether the Job
+// still needs to be resumed.
+func (c Client) Prepare(job *batchv1.Job, data func() (map[string][]byte, error)) (bool, error) {
+	if !pending(job) {
+		return false, nil
+	}
+	if job.UID == "" {
+		return false, fmt.Errorf("job %s/%s has no UID", job.Namespace, job.Name)
+	}
+	if err := c.ensureSecret(job, data); err != nil {
+		return false, err
+	}
+	return ptr.Deref(job.Spec.Suspend, false), nil
+}
+
+// Resume reloads the prepared Job and reruns admission on each conflict.
+// Never resume a replacement or completed Job.
+func (c Client) Resume(job *batchv1.Job, admit func(*batchv1.Job) (bool, error)) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current, err := c.Jobs.Get(job.Namespace, job.Name, metav1.GetOptions{})
 		if err != nil {
@@ -82,6 +89,15 @@ func (c Client) resumeJob(job *batchv1.Job) error {
 		if !pending(current) || !ptr.Deref(current.Spec.Suspend, false) {
 			return nil
 		}
+		if admit != nil {
+			allowed, err := admit(current)
+			if err != nil || !allowed {
+				return err
+			}
+			if _, err := c.Credentials(current); err != nil {
+				return err
+			}
+		}
 		updated := current.DeepCopy()
 		updated.Spec.Suspend = new(false)
 		_, err = c.Jobs.Update(updated)
@@ -90,14 +106,24 @@ func (c Client) resumeJob(job *batchv1.Job) error {
 }
 
 func (c Client) ensureSecret(job *batchv1.Job, data func() (map[string][]byte, error)) error {
-	current, err := c.Secrets.Get(job.Namespace, Name(job.Name), metav1.GetOptions{})
+	_, err := c.Credentials(job)
 	if apierrors.IsNotFound(err) {
 		return c.createSecret(job, data)
 	}
+	return err
+}
+
+// Credentials reads the captured credentials of a specific Job, including a
+// completed upload whose tag must use the same target after a rotation.
+func (c Client) Credentials(job *batchv1.Job) (map[string][]byte, error) {
+	current, err := c.Secrets.Get(job.Namespace, Name(job.Name), metav1.GetOptions{})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return validateSecret(job, current)
+	if err := validateSecret(job, current); err != nil {
+		return nil, err
+	}
+	return current.Data, nil
 }
 
 func (c Client) createSecret(job *batchv1.Job, data func() (map[string][]byte, error)) error {

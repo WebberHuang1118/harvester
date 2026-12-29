@@ -27,6 +27,7 @@ import (
 	"github.com/harvester/harvester/pkg/util/fakeclients"
 	"github.com/harvester/harvester/pkg/util/jobcredentials"
 	"github.com/harvester/harvester/pkg/util/joblifecycle"
+	resticutil "github.com/harvester/harvester/pkg/util/restic"
 )
 
 func TestJobsOwnCredentials(t *testing.T) {
@@ -104,7 +105,7 @@ func credentialFixture(t *testing.T) (
 		vmro:         restorecommon.NewVMRestoreOperatorBuilder().Build(),
 		jobClient:    fakeclients.JobClient(client.BatchV1().Jobs),
 		secretClient: fakeclients.SecretClient(client.CoreV1().Secrets),
-		clientset:    fakeclients.KubernetesClient(client),
+		scheduler:    resticutil.NewScheduler(fakeclients.KubernetesClient(client), nil, nil),
 	}
 	vmb := &harvesterv1.VirtualMachineBackup{
 		ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: "default", UID: "backup-uid"},

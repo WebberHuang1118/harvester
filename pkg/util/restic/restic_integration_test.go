@@ -215,8 +215,10 @@ func TestBackupWaitsForRestore(t *testing.T) {
 	locks, err := os.ReadDir(filepath.Join(lr.repository, "locks"))
 	require.NoError(t, err)
 
-	command := BackupCommand(shellQuote(lr.binary)+" --no-cache", "printf complete-data", "volume",
-		[]string{"ns=default", "vmb=concurrent", "sn=volume"})
+	tags := []string{"ns=default", "vmb=concurrent", "sn=volume"}
+	binary := shellQuote(lr.binary) + " --no-cache"
+	id := uploadForTag(t, binary, tags)
+	command := TagCommand(binary, tags, "first", id)
 	// Exercise multiple tag attempts quickly; unit tests check the production 5m wait.
 	command = strings.ReplaceAll(command, "--retry-lock 5m", "--retry-lock 100ms")
 	output, err := os.CreateTemp(t.TempDir(), "backup-log")

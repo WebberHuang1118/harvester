@@ -88,7 +88,7 @@ func TestRuntimeCommandOmitsEmptyBucketRegion(t *testing.T) {
 	require.Equal(t, "restic", command(repository.Region))
 }
 
-func TestJobHasCapacityReturnsFalseWhenGlobalLimitIsReached(t *testing.T) {
+func TestAdmissionAtPodLimit(t *testing.T) {
 	resetResticSettings(t)
 	require.NoError(t, settings.ThirdPartyBackupConfigSet.Set(`{"restic":{"maxConcurrentJobs":3}}`))
 	clientset := fake.NewSimpleClientset(
@@ -97,12 +97,12 @@ func TestJobHasCapacityReturnsFalseWhenGlobalLimitIsReached(t *testing.T) {
 		resticPod("pod3", "node2", corev1.PodRunning),
 	)
 
-	hasCapacity, err := JobHasCapacity(context.Background(), clientset)
+	hasCapacity, err := testAdmission(t, clientset, Check, "check")
 	require.NoError(t, err)
 	require.False(t, hasCapacity)
 }
 
-func TestJobHasCapacityReturnsTrueBelowGlobalLimit(t *testing.T) {
+func TestAdmissionBelowPodLimit(t *testing.T) {
 	resetResticSettings(t)
 	require.NoError(t, settings.ThirdPartyBackupConfigSet.Set(`{"restic":{"maxConcurrentJobs":3}}`))
 	clientset := fake.NewSimpleClientset(
@@ -110,7 +110,7 @@ func TestJobHasCapacityReturnsTrueBelowGlobalLimit(t *testing.T) {
 		resticPod("pod2", "node1", corev1.PodSucceeded),
 	)
 
-	hasCapacity, err := JobHasCapacity(context.Background(), clientset)
+	hasCapacity, err := testAdmission(t, clientset, Check, "check")
 	require.NoError(t, err)
 	require.True(t, hasCapacity)
 }
@@ -186,6 +186,9 @@ func TestForgetCommandExitCodes(t *testing.T) {
 			if tt.unlock == 0 {
 				calls += "forget\n"
 			}
+			if tt.want == 11 {
+				calls += "Repository is locked; retrying forget\n"
+			}
 			require.Equal(t, calls, string(output), "forget must run only after unlock succeeds")
 			if tt.want == 0 {
 				require.NoError(t, err)
@@ -254,9 +257,8 @@ func TestRuntimeStorageAndMemory(t *testing.T) {
 	t.Setenv(ImageEnvVar, "harvester:test")
 	require.NoError(t, settings.ThirdPartyBackupConfigSet.Set(`{"restic":{"noCache":true}}`))
 	repository := &RepositoryConfig{URL: "s3:example/bucket"}
-	runtime, capacity, err := NewJobRuntime(context.Background(), fake.NewSimpleClientset(), "secret", repository, nil)
+	runtime, err := NewJobRuntime("secret", repository, nil)
 	require.NoError(t, err)
-	require.True(t, capacity)
 	require.Contains(t, runtime.Env, corev1.EnvVar{Name: "TMPDIR", Value: "/tmp"})
 	require.Contains(t, runtime.VolumeMounts, corev1.VolumeMount{Name: CacheVolume, MountPath: "/tmp"})
 	require.Len(t, runtime.Volumes, 1)

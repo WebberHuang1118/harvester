@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	snapshotv6 "github.com/kubernetes-csi/external-snapshotter/client/v6/apis/volumesnapshot/v1"
+	ctlbatchv1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/batch/v1"
+	"github.com/rancher/wrangler/v3/pkg/generic"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -32,6 +34,19 @@ import (
 	"github.com/harvester/harvester/pkg/util/joblifecycle"
 	resticutil "github.com/harvester/harvester/pkg/util/restic"
 )
+
+func forgetJobWithStatus(status batchv1.JobStatus) (*ResticEngine, *batchv1.Job, *fake.Clientset) {
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "forget", Namespace: joblifecycle.Namespace, UID: "forget-uid",
+			Labels: resticutil.JobLabels(map[string]string{resticutil.PhaseLabel: resticutil.Forget}),
+		},
+		Status: status,
+	}
+	client := fake.NewSimpleClientset(job)
+	re := &ResticEngine{jobClient: fakeclients.JobClient(client.BatchV1().Jobs)}
+	return re, job, client
+}
 
 func TestSyncFromForgetJob(t *testing.T) {
 	tests := []struct {
@@ -58,12 +73,7 @@ func TestSyncFromForgetJob(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			job := &batchv1.Job{
-				ObjectMeta: metav1.ObjectMeta{Name: "forget", Namespace: "default", UID: "forget-uid"},
-				Status:     tt.status,
-			}
-			clientset := fake.NewSimpleClientset(job)
-			re := &ResticEngine{jobClient: fakeclients.JobClient(clientset.BatchV1().Jobs)}
+			re, job, clientset := forgetJobWithStatus(tt.status)
 			err := re.syncFromForgetJob(job)
 			if tt.wantRetry {
 				require.ErrorIs(t, err, engine.ErrRetryLater)
@@ -93,18 +103,13 @@ func TestSyncFromForgetJob(t *testing.T) {
 }
 
 func TestForgetJobDeletionFailureIsRetried(t *testing.T) {
-	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: "forget", Namespace: "default", UID: "forget-uid"},
-		Status: batchv1.JobStatus{
-			Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}},
-		},
-	}
-	clientset := fake.NewSimpleClientset(job)
+	re, job, clientset := forgetJobWithStatus(batchv1.JobStatus{
+		Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}},
+	})
 	deleteErr := errors.New("API unavailable")
 	clientset.PrependReactor("delete", "jobs", func(clienttesting.Action) (bool, runtime.Object, error) {
 		return true, nil, deleteErr
 	})
-	re := &ResticEngine{jobClient: fakeclients.JobClient(clientset.BatchV1().Jobs)}
 	require.ErrorIs(t, re.syncFromForgetJob(job), deleteErr)
 }
 
@@ -246,7 +251,7 @@ func forgetFixture(t *testing.T) (*ResticEngine, *harvesterv1.VirtualMachineBack
 		secretClient: fakeclients.SecretClient(clientset.CoreV1().Secrets),
 		targets:      backuputil.TargetClient{Settings: fakeclients.HarvesterSettingClient(clientset.HarvesterhciV1beta1().Settings), Secrets: fakeclients.SecretClient(clientset.CoreV1().Secrets)},
 		jobClient:    fakeclients.JobClient(clientset.BatchV1().Jobs),
-		clientset:    fakeclients.KubernetesClient(clientset),
+		scheduler:    resticutil.NewScheduler(fakeclients.KubernetesClient(clientset), nil, nil),
 	}
 	scheme := runtime.NewScheme()
 	_ = snapshotv6.AddToScheme(scheme)
@@ -307,6 +312,7 @@ func TestForgetJobRetriesNextVolume(t *testing.T) {
 	require.ErrorIs(t, re.forgetVolume(vmb, 0), engine.ErrRetryLater)
 	first := forgetJob(t, clientset, joblifecycle.Namespace, firstName)
 	first.Status.Succeeded = 1
+	first.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
 	_, err = clientset.BatchV1().Jobs(joblifecycle.Namespace).UpdateStatus(
 		context.Background(), first, metav1.UpdateOptions{},
 	)
@@ -382,14 +388,14 @@ func TestJobsOwnCredentials(t *testing.T) {
 	require.NoError(t, err)
 	forgetName, err := re.forgetJobName(vmb, vb)
 	require.NoError(t, err)
-	require.NoError(t, re.createBackupJob(vmb, vb, "clone", backupName))
+	require.NoError(t, re.createUploadJob(vmb, vb, "clone", backupName))
 	require.NoError(t, re.createCheckJob(vmb, vb, checkName))
 	require.NoError(t, re.createForgetJob(vmb, vb, forgetName))
 	secrets := client.CoreV1().Secrets(joblifecycle.Namespace)
 	for _, name := range []string{backupName, checkName, forgetName} {
 		job, err := client.BatchV1().Jobs(joblifecycle.Namespace).Get(context.Background(), name, metav1.GetOptions{})
 		require.NoError(t, err)
-		require.False(t, *job.Spec.Suspend)
+		require.Equal(t, name == forgetName, *job.Spec.Suspend, "forget waits for the upload and check")
 		secretName := jobcredentials.Name(name)
 		var refs []string
 		for _, env := range job.Spec.Template.Spec.Containers[0].Env {
@@ -408,7 +414,7 @@ func TestJobsOwnCredentials(t *testing.T) {
 		require.NoError(t, secrets.Delete(context.Background(), secretName, metav1.DeleteOptions{}))
 	}
 	// Repeated reconciliation repairs dependencies for every Job type.
-	require.ErrorIs(t, re.reconcileBackupJob(vmb, vb), engine.ErrRetryLater)
+	require.ErrorIs(t, re.reconcileUpload(vmb, vb), engine.ErrRetryLater)
 	_, err = re.checkRemoteSnapshot(vmb, vb)
 	require.ErrorIs(t, err, engine.ErrRetryLater)
 	require.ErrorIs(t, re.forgetVolume(vmb, 0), engine.ErrRetryLater)
@@ -500,8 +506,11 @@ func TestCleanupDecisionSurvivesRestart(t *testing.T) {
 func TestBackupJobFailurePrecedesRemoteCheck(t *testing.T) {
 	re, vmb, client := forgetFixture(t)
 	vb := &vmb.Status.VolumeBackups[0]
-	for _, prefix := range []string{jobNamePrefix, checkJobNamePrefix} {
-		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: joblifecycle.Name(prefix, vmb, *vb.Name), Namespace: joblifecycle.Namespace}}
+	for prefix, phase := range map[string]string{jobNamePrefix: resticutil.Upload, checkJobNamePrefix: resticutil.Check} {
+		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+			Name: joblifecycle.Name(prefix, vmb, *vb.Name), Namespace: joblifecycle.Namespace,
+			Labels: resticutil.JobLabels(map[string]string{resticutil.PhaseLabel: phase}),
+		}}
 		joblifecycle.Track(&job.ObjectMeta, vmb, vmBackupKind)
 		job.Status.Succeeded = 1
 		if prefix == jobNamePrefix {
@@ -512,8 +521,46 @@ func TestBackupJobFailurePrecedesRemoteCheck(t *testing.T) {
 		_, err := client.BatchV1().Jobs(job.Namespace).Create(context.Background(), job, metav1.CreateOptions{})
 		require.NoError(t, err)
 	}
-	require.ErrorContains(t, re.reconcileBackupJob(vmb, vb), "failed")
+	require.ErrorContains(t, re.reconcileUpload(vmb, vb), "failed")
 	require.False(t, re.vmbo.GetVolBackupReadyToUse(vb))
+}
+
+type jobWatch struct {
+	ctlbatchv1.JobController
+	handle generic.ObjectHandler[*batchv1.Job]
+}
+
+func (w *jobWatch) OnChange(_ context.Context, _ string, handle generic.ObjectHandler[*batchv1.Job]) {
+	w.handle = handle
+}
+
+func TestRestoreWakesWaitingWriter(t *testing.T) {
+	re, vmb, client := forgetFixture(t)
+	watch := &jobWatch{}
+	re.jobController = watch
+	var owners []string
+	re.RegisterWatchers(t.Context(), func(ns, name string) { owners = append(owners, ns+"/"+name) })
+
+	reader := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name: "dump", Namespace: joblifecycle.Namespace,
+		Labels: resticutil.JobLabels(map[string]string{resticutil.PhaseLabel: resticutil.Restore}),
+	}}
+	restore := &metav1.ObjectMeta{Name: "restore", Namespace: "other", UID: "restore-uid"}
+	joblifecycle.Track(&reader.ObjectMeta, restore, datamover.RestoreKind)
+	jobs := client.BatchV1().Jobs(reader.Namespace)
+	reader, err := jobs.Create(t.Context(), reader, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.ErrorIs(t, re.forgetVolume(vmb, 0), engine.ErrRetryLater)
+	_, err = watch.handle(reader.Name, reader)
+	require.NoError(t, err)
+	require.Empty(t, owners)
+
+	reader.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	reader, err = jobs.UpdateStatus(t.Context(), reader, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, err = watch.handle(reader.Name, reader)
+	require.NoError(t, err)
+	require.Equal(t, []string{vmb.Namespace + "/" + vmb.Name}, owners)
 }
 
 func removeFixture(t *testing.T) (*ResticEngine, *harvesterv1.VirtualMachineBackup, *fake.Clientset) {
@@ -526,18 +573,17 @@ func removeFixture(t *testing.T) (*ResticEngine, *harvesterv1.VirtualMachineBack
 	require.NoError(t, err)
 	re.vmbo = backupcommon.NewVMBackupOperatorBuilder().
 		WithClient(fakeclients.VMBackupClient(client.HarvesterhciV1beta1().VirtualMachineBackups)).Build()
-	for i := range vmb.Status.VolumeBackups {
-		require.ErrorIs(t, re.forgetVolume(vmb, i), engine.ErrRetryLater)
-	}
+	require.ErrorIs(t, re.forgetVolume(vmb, 0), engine.ErrRetryLater)
 	return re, vmb, client
 }
 
-func completeForgetJob(t *testing.T, client *fake.Clientset, namespace, name string) *batchv1.Job {
+func completeJob(t *testing.T, client *fake.Clientset, namespace, name string) *batchv1.Job {
 	t.Helper()
 	jobs := client.BatchV1().Jobs(namespace)
 	job, err := jobs.Get(context.Background(), name, metav1.GetOptions{})
 	require.NoError(t, err)
 	job.Status.Succeeded = 1
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
 	job, err = jobs.UpdateStatus(context.Background(), job, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	return job
@@ -549,7 +595,10 @@ func TestRemoveWaitsForAllVolumes(t *testing.T) {
 	require.NoError(t, err)
 	second, err := re.forgetJobName(vmb, &vmb.Status.VolumeBackups[1])
 	require.NoError(t, err)
-	job := completeForgetJob(t, client, joblifecycle.Namespace, first)
+	require.ErrorIs(t, re.forgetVolume(vmb, 1), datamover.ErrPending)
+	_, err = re.jobClient.Get(joblifecycle.Namespace, second, metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err))
+	job := completeJob(t, client, joblifecycle.Namespace, first)
 	// An external deletion must not erase this volume's completed result.
 	job.DeletionTimestamp = ptr.To(metav1.Now())
 	_, err = client.BatchV1().Jobs(joblifecycle.Namespace).Update(context.Background(), job, metav1.UpdateOptions{})
@@ -559,9 +608,13 @@ func TestRemoveWaitsForAllVolumes(t *testing.T) {
 	require.ErrorIs(t, err, engine.ErrRetryLater)
 	for _, action := range client.Actions() {
 		require.NotEqual(t, "delete", action.GetVerb(), "retain the first result while another volume is pending")
-		require.NotEqual(t, "update", action.GetVerb(), "do not release the first result early")
+		if action.GetResource().Resource == "jobs" && action.GetVerb() == "update" {
+			updatedJob := action.(clienttesting.UpdateAction).GetObject().(*batchv1.Job)
+			require.Equal(t, second, updatedJob.Name, "only resume the next volume")
+			require.False(t, *updatedJob.Spec.Suspend)
+		}
 	}
-	completeForgetJob(t, client, joblifecycle.Namespace, second)
+	completeJob(t, client, joblifecycle.Namespace, second)
 	updated, err := re.Remove(vmb, true)
 	require.NoError(t, err)
 	require.Equal(t, "true", updated.Annotations[backupcommon.CompleteAnnotation])
@@ -573,9 +626,10 @@ func TestRemoveWaitsForAllVolumes(t *testing.T) {
 func TestRemoveRetriesPartialDeletion(t *testing.T) {
 	re, vmb, client := removeFixture(t)
 	for i := range vmb.Status.VolumeBackups {
+		require.ErrorIs(t, re.forgetVolume(vmb, i), engine.ErrRetryLater)
 		name, err := re.forgetJobName(vmb, &vmb.Status.VolumeBackups[i])
 		require.NoError(t, err)
-		completeForgetJob(t, client, joblifecycle.Namespace, name)
+		completeJob(t, client, joblifecycle.Namespace, name)
 	}
 	second, err := re.forgetJobName(vmb, &vmb.Status.VolumeBackups[1])
 	require.NoError(t, err)
@@ -657,7 +711,7 @@ func TestJobsUseValidatedCredentials(t *testing.T) {
 			var err error
 			switch operation {
 			case "backup":
-				err = re.createBackupJob(vmb, vb, "clone", "captured")
+				err = re.createUploadJob(vmb, vb, "clone", "captured")
 			case "check":
 				err = re.createCheckJob(vmb, vb, "captured")
 			case "forget":
@@ -692,7 +746,7 @@ func TestInvalidCredentialsCreateNoJobs(t *testing.T) {
 				vb := &vmb.Status.VolumeBackups[0]
 				switch operation {
 				case "backup":
-					err = re.createBackupJob(vmb, vb, "clone", "invalid")
+					err = re.createUploadJob(vmb, vb, "clone", "invalid")
 				case "check":
 					err = re.createCheckJob(vmb, vb, "invalid")
 				case "forget":

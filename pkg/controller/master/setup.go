@@ -38,11 +38,10 @@ type registerFunc func(context.Context, *config.Management, config.Options) erro
 
 var registerFuncs = []registerFunc{
 	addon.Register,
-	backup.RegisterBackup,
+	backup.RegisterBackupAndRestore,
 	backup.RegisterBackupBackingImage,
 	backup.RegisterBackupMetadata,
 	backup.RegisterBackupTarget,
-	backup.RegisterRestore,
 	image.Register,
 	keypair.Register,
 	kubevirt.Register,

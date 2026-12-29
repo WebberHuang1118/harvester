@@ -24,6 +24,7 @@ import (
 	"github.com/harvester/harvester/pkg/util/datamover"
 	"github.com/harvester/harvester/pkg/util/fakeclients"
 	"github.com/harvester/harvester/pkg/util/joblifecycle"
+	resticutil "github.com/harvester/harvester/pkg/util/restic"
 )
 
 func TestCompletionWaitsForHandoff(t *testing.T) {
@@ -44,6 +45,9 @@ func TestRunningJobWaitsWithoutChangingProgress(t *testing.T) {
 	vr := &harvesterv1.VolumeRestore{Progress: 30}
 	job := &batchv1.Job{Status: batchv1.JobStatus{Active: 1}}
 
+	require.ErrorIs(t, re.syncFromJob(nil, vr, nil, job), engine.ErrRetryLater)
+	// A successful Pod can be reported before the Job is complete.
+	job.Status = batchv1.JobStatus{Succeeded: 1}
 	require.ErrorIs(t, re.syncFromJob(nil, vr, nil, job), engine.ErrRetryLater)
 	require.Equal(t, 30, vr.Progress)
 }
@@ -326,7 +330,7 @@ func TestDeletionRetries(t *testing.T) {
 	})
 	client.ClearActions()
 	require.ErrorIs(t, re.Delete(vmr), deleteErr)
-	restarted := &ResticRestoreEngine{vmro: re.vmro, jobClient: re.jobClient, clientset: re.clientset}
+	restarted := &ResticRestoreEngine{vmro: re.vmro, jobClient: re.jobClient, scheduler: re.scheduler}
 	fail = false
 	require.NoError(t, restarted.Delete(vmr))
 	for _, action := range client.Actions() {
@@ -354,7 +358,16 @@ func completedTransfer(t *testing.T, e *ResticRestoreEngine, vmb *harvesterv1.Vi
 		action.(clienttesting.CreateAction).GetObject().(*corev1.PersistentVolumeClaim).UID = "destination-uid"
 		return false, nil, nil
 	})
-	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: e.jobName(vmr, vr), Namespace: joblifecycle.Namespace}, Status: batchv1.JobStatus{Succeeded: 1}}
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: e.jobName(vmr, vr), Namespace: joblifecycle.Namespace,
+			Labels: resticutil.JobLabels(map[string]string{resticutil.PhaseLabel: resticutil.Restore}),
+		},
+		Status: batchv1.JobStatus{
+			Succeeded:  1,
+			Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}},
+		},
+	}
 	joblifecycle.Track(&job.ObjectMeta, vmr, vmRestoreKind)
 	job, err = e.jobClient.Create(job)
 	require.NoError(t, err)

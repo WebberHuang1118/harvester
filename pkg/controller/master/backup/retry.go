@@ -2,9 +2,6 @@ package backup
 
 import (
 	"errors"
-	"net"
-
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/harvester/harvester/pkg/util/datamover"
 )
@@ -23,7 +20,7 @@ func onlyRetry(err error, pending ...error) bool {
 		}
 		return len(causes) > 0
 	}
-	if errors.Is(err, datamover.ErrPending) || isTransient(err) {
+	if errors.Is(err, datamover.ErrPending) || datamover.IsTransient(err) {
 		return true
 	}
 	for _, state := range pending {
@@ -32,12 +29,4 @@ func onlyRetry(err error, pending ...error) bool {
 		}
 	}
 	return false
-}
-
-func isTransient(err error) bool {
-	var networkError net.Error
-	return apierrors.IsAlreadyExists(err) || apierrors.IsConflict(err) ||
-		apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
-		apierrors.IsTooManyRequests(err) || apierrors.IsServiceUnavailable(err) ||
-		apierrors.IsInternalError(err) || errors.As(err, &networkError)
 }

@@ -13,10 +13,11 @@ var (
 	ErrRetryLater = errors.New("retry later error")
 )
 
-// Restic and Kopia use the same Job lifecycle policy:
+// Backup Job lifecycle:
 //
 //	Job type             Restic               Kopia
-//	Backup/create Job    TTL 60s, backoff 0   TTL 60s, backoff 0
+//	Backup/create Job    No TTL, backoff 0    TTL 60s, backoff 0
+//	Completion tag Job   No TTL, backoff 3    -
 //	Snapshot-check Job   TTL 60s, backoff 0   TTL 60s, backoff 0
 //	Forget Job           No TTL, backoff 3    No TTL, backoff 3
 //
